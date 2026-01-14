@@ -36,19 +36,13 @@ var upgrader = websocket.Upgrader{
 func Start(cfg Config) error {
 	r := gin.Default()
 
-	// Serve the embedded frontend assets
-	r.StaticFS("/assets", frontend.GetFileSystem())
-	
-	// Main entry point, redirect to assets/index.html if needed, or serve directly?
-	// Ghostty WASM usually needs to be served.
-	// Let's explicitly serve index.html at root for convenience
-	r.GET("/", func(c *gin.Context) {
-		c.FileFromFS("index.html", frontend.GetFileSystem())
-	})
-
+	// Serve websockets
 	r.GET("/ws", func(c *gin.Context) {
 		handleWebsocket(c.Writer, c.Request, cfg.CommandFactory)
 	})
+
+    // Fallback to static file server for all other paths
+	r.NoRoute(gin.WrapH(http.FileServer(frontend.GetFileSystem())))
 
 	log.Printf("Listening on %s...", cfg.Address)
 	return r.Run(cfg.Address)
