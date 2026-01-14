@@ -49,7 +49,8 @@ async function startTerminal() {
     // Terminal -> WebSocket
     term.onData((data) => {
         if (socket.readyState === WebSocket.OPEN) {
-            socket.send(data);
+            const encoder = new TextEncoder();
+            socket.send(encoder.encode(data));
         }
     });
 

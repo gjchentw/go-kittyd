@@ -1,16 +1,19 @@
 package kittyd
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"kittyd/frontend"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"sync"
 	"syscall"
-
+	"time"
 	"unsafe"
 
 	"github.com/creack/pty"
@@ -18,12 +21,20 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// CommandFactory is a function that returns the command to be executed in the terminal.
-type CommandFactory func() *exec.Cmd
+// Terminal defines the interface for a terminal session.
+type Terminal interface {
+	io.ReadWriteCloser
+	Resize(rows, cols int) error
+}
+
+// SessionFactory creates a new terminal session.
+type SessionFactory func() (Terminal, error)
 
 type Config struct {
 	Address        string
-	CommandFactory CommandFactory
+	SessionFactory SessionFactory
+	// OnReload is called when SIGHUP is received.
+	OnReload func()
 }
 
 var upgrader = websocket.Upgrader{
@@ -33,28 +44,74 @@ var upgrader = websocket.Upgrader{
 }
 
 // Start initializes and runs the kittyd server.
+// It handles POSIX signals:
+// - SIGINT, SIGTERM: Graceful shutdown.
+// - SIGHUP: Trigger OnReload callback.
 func Start(cfg Config) error {
 	r := gin.Default()
 
 	// Serve websockets
 	r.GET("/ws", func(c *gin.Context) {
-		handleWebsocket(c.Writer, c.Request, cfg.CommandFactory)
+		handleWebsocket(c.Writer, c.Request, cfg.SessionFactory)
 	})
 
-    // Fallback to static file server for all other paths
+	// Fallback to static file server for all other paths
 	r.NoRoute(gin.WrapH(http.FileServer(frontend.GetFileSystem())))
 
-	log.Printf("Listening on %s...", cfg.Address)
-	return r.Run(cfg.Address)
+	srv := &http.Server{
+		Addr:    cfg.Address,
+		Handler: r,
+	}
+
+	// Service connections in a goroutine
+	go func() {
+		log.Printf("Listening on %s...", cfg.Address)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("listen: %s\n", err)
+		}
+	}()
+
+	// Wait for interrupt signal to gracefully shutdown the server
+	quit := make(chan os.Signal, 1)
+	// kill (no param) default send syscall.SIGTERM
+	// kill -2 is syscall.SIGINT
+	// kill -9 is syscall.SIGKILL but can't be caught
+	// kill -1 is syscall.SIGHUP
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	for {
+		sig := <-quit
+		switch sig {
+		case syscall.SIGHUP:
+			log.Println("Received SIGHUP, reloading configuration...")
+			if cfg.OnReload != nil {
+				cfg.OnReload()
+			}
+		case syscall.SIGINT, syscall.SIGTERM:
+			log.Println("Shutting down server...")
+			
+			// The context is used to inform the server it has 5 seconds to finish
+			// the request it is currently handling
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			
+			if err := srv.Shutdown(ctx); err != nil {
+				log.Fatal("Server forced to shutdown:", err)
+				return err
+			}
+			log.Println("Server exiting")
+			return nil
+		}
+	}
 }
 
 type resizeMsg struct {
-	Type string `json:"type"` // "resize"
+	Type string `json:"type"`
 	Rows int    `json:"rows"`
 	Cols int    `json:"cols"`
 }
 
-func handleWebsocket(w http.ResponseWriter, r *http.Request, factory CommandFactory) {
+func handleWebsocket(w http.ResponseWriter, r *http.Request, factory SessionFactory) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("Failed to upgrade websocket: %v", err)
@@ -62,39 +119,26 @@ func handleWebsocket(w http.ResponseWriter, r *http.Request, factory CommandFact
 	}
 	defer conn.Close()
 
-	cmd := factory()
-	
-	// Enforce TERM=xterm-kitty
-	cmd.Env = append(os.Environ(), "TERM=xterm-kitty")
-
-	// Start the command with a PTY
-	ptmx, err := pty.Start(cmd)
+	term, err := factory()
 	if err != nil {
-		log.Printf("Failed to start pty: %v", err)
-		conn.WriteMessage(websocket.TextMessage, []byte("Failed to start pty: "+err.Error()))
+		log.Printf("Failed to create terminal session: %v", err)
+		conn.WriteMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error()))
 		return
 	}
-	defer func() {
-		_ = ptmx.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
+	defer term.Close()
 
-	// Handle window resize logic
-	// We need a way to set initial size or handle resize events from the client
-	
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// PTY Reader -> Websocket Writer (Binary)
+	// Terminal -> Websocket (Binary)
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, 4096)
 		for {
-			n, err := ptmx.Read(buf)
+			n, err := term.Read(buf)
 			if err != nil {
 				if err != io.EOF {
-					log.Printf("Read from pty failed: %v", err)
+					log.Printf("Read from terminal failed: %v", err)
 				}
 				break
 			}
@@ -106,7 +150,7 @@ func handleWebsocket(w http.ResponseWriter, r *http.Request, factory CommandFact
 		}
 	}()
 
-	// Websocket Reader -> PTY Writer (Binary) & Control (Text)
+	// Websocket -> Terminal (Binary) & Control (Text)
 	go func() {
 		defer wg.Done()
 		for {
@@ -119,18 +163,16 @@ func handleWebsocket(w http.ResponseWriter, r *http.Request, factory CommandFact
 			}
 
 			if messageType == websocket.BinaryMessage {
-				// Byte-perfect pass-through to PTY
-				_, err = ptmx.Write(data)
+				_, err = term.Write(data)
 				if err != nil {
-					log.Printf("Write to pty failed: %v", err)
+					log.Printf("Write to terminal failed: %v", err)
 					break
 				}
 			} else if messageType == websocket.TextMessage {
-				// Control message (JSON)
 				var msg resizeMsg
 				if err := json.Unmarshal(data, &msg); err == nil {
 					if msg.Type == "resize" {
-						setWinsize(ptmx, msg.Rows, msg.Cols)
+						term.Resize(msg.Rows, msg.Cols)
 					}
 				}
 			}
@@ -140,8 +182,36 @@ func handleWebsocket(w http.ResponseWriter, r *http.Request, factory CommandFact
 	wg.Wait()
 }
 
-// setWinsize uses syscall to set the terminal size
-func setWinsize(f *os.File, rows, cols int) {
+// OSCommandTerminal is a concrete implementation of Terminal using os/exec and PTY.
+type OSCommandTerminal struct {
+	ptmx *os.File
+	cmd  *exec.Cmd
+}
+
+func NewOSCommandTerminal(cmd *exec.Cmd) (*OSCommandTerminal, error) {
+	cmd.Env = append(os.Environ(), "TERM=xterm-kitty")
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		return nil, err
+	}
+	return &OSCommandTerminal{ptmx: ptmx, cmd: cmd}, nil
+}
+
+func (t *OSCommandTerminal) Read(p []byte) (int, error) {
+	return t.ptmx.Read(p)
+}
+
+func (t *OSCommandTerminal) Write(p []byte) (int, error) {
+	return t.ptmx.Write(p)
+}
+
+func (t *OSCommandTerminal) Close() error {
+	_ = t.ptmx.Close()
+	_ = t.cmd.Process.Kill()
+	return t.cmd.Wait()
+}
+
+func (t *OSCommandTerminal) Resize(rows, cols int) error {
 	ws := struct {
 		Row uint16
 		Col uint16
@@ -151,11 +221,12 @@ func setWinsize(f *os.File, rows, cols int) {
 	
 	_, _, errno := syscall.Syscall(
 		syscall.SYS_IOCTL,
-		f.Fd(),
+		t.ptmx.Fd(),
 		syscall.TIOCSWINSZ,
 		uintptr(unsafe.Pointer(&ws)),
 	)
 	if errno != 0 {
-		log.Printf("Failed to set winsize: %v", errno)
+		return errno
 	}
+	return nil
 }
