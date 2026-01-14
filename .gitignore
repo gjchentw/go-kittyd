@@ -1,0 +1,17 @@
+# Binaries
+demo
+*.exe
+*.test
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# IDES and System
+.DS_Store
+.idea/
+.vscode/
+
+# Go
+vendor/
