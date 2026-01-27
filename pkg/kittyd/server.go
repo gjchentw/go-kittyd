@@ -32,7 +32,6 @@ type Terminal interface {
 type SessionFactory func() (Terminal, error)
 
 type Config struct {
-	Address        string
 	SessionFactory SessionFactory
 	// OnReload is called when SIGHUP is received.
 	OnReload func()
@@ -132,7 +131,7 @@ func (cfg Config) HandleDist(c *gin.Context) {
 // It handles POSIX signals:
 // - SIGINT, SIGTERM: Graceful shutdown.
 // - SIGHUP: Trigger OnReload callback.
-func Start(cfg Config) error {
+func Start(addr string, cfg Config) error {
 	r := gin.Default()
 
 	// Use IKittyd and Features internally to avoid duplication
@@ -147,7 +146,6 @@ func Start(cfg Config) error {
 	})
 
 	// Default address to :8080 (IPv4 and IPv6) if not provided
-	addr := cfg.Address
 	if addr == "" {
 		addr = ":8080"
 	}
