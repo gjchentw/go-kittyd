@@ -78,7 +78,7 @@ package main
 
 import (
 	"log"
-	"kittyd/pkg/kittyd"
+	"github.com/gjchentw/go-kittyd/pkg/kittyd"
 )
 
 func main() {

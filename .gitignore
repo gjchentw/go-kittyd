@@ -5,7 +5,6 @@ demo
 
 # Frontend
 frontend/node_modules/
-frontend/dist/
 frontend/.vite/
 
 # IDES and System

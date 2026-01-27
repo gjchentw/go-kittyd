@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"kittyd/frontend"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +14,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/gjchentw/go-kittyd/frontend"
 
 	"github.com/creack/pty"
 	"github.com/gin-gonic/gin"
@@ -89,12 +90,12 @@ func Start(cfg Config) error {
 			}
 		case syscall.SIGINT, syscall.SIGTERM:
 			log.Println("Shutting down server...")
-			
+
 			// The context is used to inform the server it has 5 seconds to finish
 			// the request it is currently handling
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			
+
 			if err := srv.Shutdown(ctx); err != nil {
 				log.Fatal("Server forced to shutdown:", err)
 				return err
@@ -218,7 +219,7 @@ func (t *OSCommandTerminal) Resize(rows, cols int) error {
 		X   uint16
 		Y   uint16
 	}{uint16(rows), uint16(cols), 0, 0}
-	
+
 	_, _, errno := syscall.Syscall(
 		syscall.SYS_IOCTL,
 		t.ptmx.Fd(),

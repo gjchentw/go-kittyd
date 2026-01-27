@@ -1,4 +1,4 @@
-module kittyd
+module github.com/gjchentw/go-kittyd
 
 go 1.23.0
 
