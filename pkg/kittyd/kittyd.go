@@ -21,7 +21,7 @@ type kittyd struct {
 // New creates a new IKittyd instance
 func New(cfg Config) IKittyd {
 	return &kittyd{
-		cfg: cfg,
+		cfg: getConfig(cfg),
 	}
 }
 

@@ -31,10 +31,35 @@ type Terminal interface {
 // SessionFactory creates a new terminal session.
 type SessionFactory func() (Terminal, error)
 
+// Logger defines a simple interface for logging, compatible with std log and zerolog.
+type Logger interface {
+	Printf(format string, v ...interface{})
+}
+
 type Config struct {
 	SessionFactory SessionFactory
 	// OnReload is called when SIGHUP is received.
 	OnReload func()
+	// Dist is the filesystem for static assets (Ghostty).
+	Dist http.FileSystem
+	// Logger is the logger instance.
+	Logger Logger
+}
+
+// getConfig returns a Config with default values if they are not provided.
+func getConfig(cfg Config) Config {
+	if cfg.SessionFactory == nil {
+		cfg.SessionFactory = func() (Terminal, error) {
+			return NewEchoTerminal(), nil
+		}
+	}
+	if cfg.Dist == nil {
+		cfg.Dist = frontend.GetFileSystem()
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = log.Default()
+	}
+	return cfg
 }
 
 var upgrader = websocket.Upgrader{
@@ -53,13 +78,13 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 	defer conn.Close()
 
 	if cfg.SessionFactory == nil {
-		log.Printf("SessionFactory is nil")
+		cfg.Logger.Printf("SessionFactory is nil")
 		return
 	}
 
 	term, err := cfg.SessionFactory()
 	if err != nil {
-		log.Printf("Failed to create terminal session: %v", err)
+		cfg.Logger.Printf("Failed to create terminal session: %v", err)
 		conn.WriteMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error()))
 		return
 	}
@@ -103,7 +128,7 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 			if messageType == websocket.BinaryMessage {
 				_, err = term.Write(data)
 				if err != nil {
-					log.Printf("Write to terminal failed: %v", err)
+					cfg.Logger.Printf("Write to terminal failed: %v", err)
 					break
 				}
 			} else if messageType == websocket.TextMessage {
@@ -123,7 +148,7 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 // HandleDist for GET /dist/*filepath (Ghostty assets)
 func (cfg Config) HandleDist(c *gin.Context) {
 	// Strip the "/dist" prefix for the file server
-	staticServer := http.StripPrefix("/dist", http.FileServer(frontend.GetFileSystem()))
+	staticServer := http.StripPrefix("/dist", http.FileServer(cfg.Dist))
 	staticServer.ServeHTTP(c.Writer, c.Request)
 }
 
@@ -150,6 +175,8 @@ func Start(addr string, cfg Config) error {
 		addr = ":8080"
 	}
 
+	cfg = getConfig(cfg)
+
 	srv := &http.Server{
 		Addr:    addr,
 		Handler: r,
@@ -157,9 +184,9 @@ func Start(addr string, cfg Config) error {
 
 	// Service connections in a goroutine
 	go func() {
-		log.Printf("Listening on %s...", addr)
+		cfg.Logger.Printf("Listening on %s...", addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Printf("listen: %s\n", err)
+			cfg.Logger.Printf("listen: %s\n", err)
 		}
 	}()
 
@@ -171,12 +198,12 @@ func Start(addr string, cfg Config) error {
 		sig := <-quit
 		switch sig {
 		case syscall.SIGHUP:
-			log.Println("Received SIGHUP, reloading configuration...")
+			cfg.Logger.Printf("Received SIGHUP, reloading configuration...")
 			if cfg.OnReload != nil {
 				cfg.OnReload()
 			}
 		case syscall.SIGINT, syscall.SIGTERM:
-			log.Println("Shutting down server...")
+			cfg.Logger.Printf("Shutting down server...")
 
 			// The context is used to inform the server it has 5 seconds to finish
 			// the request it is currently handling
@@ -184,10 +211,10 @@ func Start(addr string, cfg Config) error {
 			defer cancel()
 
 			if err := srv.Shutdown(ctx); err != nil {
-				log.Fatal("Server forced to shutdown:", err)
+				cfg.Logger.Printf("Server forced to shutdown: %v", err)
 				return err
 			}
-			log.Println("Server exiting")
+			cfg.Logger.Printf("Server exiting")
 			return nil
 		}
 	}

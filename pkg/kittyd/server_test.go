@@ -98,7 +98,7 @@ func TestHandleWebsocket_Error(t *testing.T) {
 	// until the upgrade check. Since we can't easily mock websocket handshake in httptest
 	// without a real listener, we verify it doesn't panic.
 	assert.NotPanics(t, func() {
-		cfg.HandleWebsocket(c)
+		getConfig(cfg).HandleWebsocket(c)
 	})
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
@@ -112,7 +112,7 @@ func TestHandleDist(t *testing.T) {
 
 	// Test a file that might exist (index.html is most likely if built)
 	c.Request = httptest.NewRequest("GET", "/dist/index.html", nil)
-	cfg.HandleDist(c)
+	getConfig(cfg).HandleDist(c)
 
 	// 404 is fine if not built, as long as it's a valid response from the handler
 	assert.Contains(t, []int{http.StatusOK, http.StatusNotFound}, w.Code)
