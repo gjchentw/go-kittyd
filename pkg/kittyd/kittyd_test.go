@@ -10,25 +10,28 @@ import (
 )
 
 func TestNew(t *testing.T) {
-	factory := func() (Terminal, error) {
-		return nil, nil
+	cfg := Config{
+		SessionFactory: func() (Terminal, error) {
+			return nil, nil
+		},
 	}
-	k := New(factory)
+	k := New(cfg)
 	assert.NotNil(t, k)
 	_, ok := k.(*kittyd)
 	assert.True(t, ok)
 }
 
 func TestFeatures(t *testing.T) {
-	factory := func() (Terminal, error) {
-		return nil, nil
+	cfg := Config{
+		SessionFactory: func() (Terminal, error) {
+			return nil, nil
+		},
 	}
-	k := New(factory)
+	k := New(cfg)
 	f := Features(k)
 	assert.NotNil(t, f)
 
 	routes := f.GetRoutes()
-	// We expect 2 routes: /ws and /dist/*filepath
 	assert.Len(t, routes, 2)
 
 	foundWS := false
@@ -46,17 +49,11 @@ func TestFeatures(t *testing.T) {
 }
 
 func TestDistHandler(t *testing.T) {
-	// Setup gin in test mode
 	gin.SetMode(gin.TestMode)
 
-	factory := func() (Terminal, error) {
-		return nil, nil
-	}
-	k := New(factory)
+	cfg := Config{}
+	k := New(cfg)
 
-	// Create a test request to /dist/index.html
-	// Note: since we embed the frontend, we expect index.html to exist in the embedded FS if it was built.
-	// If it's empty/mock, it might 404, but we want to see the handler respond.
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest("GET", "/dist/index.html", nil)
@@ -64,28 +61,25 @@ func TestDistHandler(t *testing.T) {
 
 	k.Dist(c)
 
-	// If the file exists in embedded FS, we should get 200 or 404 depending on build state.
-	// At minimum, we check that it doesn't panic and returns a valid HTTP response.
 	assert.Contains(t, []int{http.StatusOK, http.StatusNotFound}, w.Code)
 }
 
 func TestWSHandlerBasic(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	factory := func() (Terminal, error) {
-		return nil, nil
+	cfg := Config{
+		SessionFactory: func() (Terminal, error) {
+			return nil, nil
+		},
 	}
-	k := New(factory)
+	k := New(cfg)
 
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
-	// Normal HTTP request to WS handler should fail with "not a websocket handshake"
 	c.Request = httptest.NewRequest("GET", "/ws", nil)
 
-	// This shouldn't panic
 	assert.NotPanics(t, func() {
 		k.WS(c)
 	})
 
-	// WebSocket upgrade fails on normal HTTP Request
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 }

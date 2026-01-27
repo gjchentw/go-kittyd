@@ -18,6 +18,7 @@ import (
 	"github.com/creack/pty"
 	"github.com/gin-gonic/gin"
 	"github.com/ginmills/ginmill"
+	"github.com/gjchentw/go-kittyd/frontend"
 	"github.com/gorilla/websocket"
 )
 
@@ -43,6 +44,90 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
+// HandleWebsocket for GET /ws (WebSocket terminal)
+func (cfg Config) HandleWebsocket(c *gin.Context) {
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		log.Printf("Failed to upgrade websocket: %v", err)
+		return
+	}
+	defer conn.Close()
+
+	if cfg.SessionFactory == nil {
+		log.Printf("SessionFactory is nil")
+		return
+	}
+
+	term, err := cfg.SessionFactory()
+	if err != nil {
+		log.Printf("Failed to create terminal session: %v", err)
+		conn.WriteMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error()))
+		return
+	}
+	defer term.Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Terminal -> Websocket (Binary)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 4096)
+		for {
+			n, err := term.Read(buf)
+			if err != nil {
+				if err != io.EOF {
+					log.Printf("Read from terminal failed: %v", err)
+				}
+				break
+			}
+			err = conn.WriteMessage(websocket.BinaryMessage, buf[:n])
+			if err != nil {
+				log.Printf("Write to websocket failed: %v", err)
+				break
+			}
+		}
+	}()
+
+	// Websocket -> Terminal (Binary) & Control (Text)
+	go func() {
+		defer wg.Done()
+		for {
+			messageType, data, err := conn.ReadMessage()
+			if err != nil {
+				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+					log.Printf("Websocket closed unexpected: %v", err)
+				}
+				break
+			}
+
+			if messageType == websocket.BinaryMessage {
+				_, err = term.Write(data)
+				if err != nil {
+					log.Printf("Write to terminal failed: %v", err)
+					break
+				}
+			} else if messageType == websocket.TextMessage {
+				var msg resizeMsg
+				if err := json.Unmarshal(data, &msg); err == nil {
+					if msg.Type == "resize" {
+						term.Resize(msg.Rows, msg.Cols)
+					}
+				}
+			}
+		}
+	}()
+
+	wg.Wait()
+}
+
+// HandleDist for GET /dist/*filepath (Ghostty assets)
+func (cfg Config) HandleDist(c *gin.Context) {
+	// Strip the "/dist" prefix for the file server
+	staticServer := http.StripPrefix("/dist", http.FileServer(frontend.GetFileSystem()))
+	staticServer.ServeHTTP(c.Writer, c.Request)
+}
+
 // Start initializes and runs the kittyd server.
 // It handles POSIX signals:
 // - SIGINT, SIGTERM: Graceful shutdown.
@@ -51,7 +136,7 @@ func Start(cfg Config) error {
 	r := gin.Default()
 
 	// Use IKittyd and Features internally to avoid duplication
-	k := New(cfg.SessionFactory)
+	k := New(cfg)
 	features := Features(k)
 	s := &ginmill.Server{Engine: r}
 	s.With(features)
@@ -114,77 +199,6 @@ type resizeMsg struct {
 	Type string `json:"type"`
 	Rows int    `json:"rows"`
 	Cols int    `json:"cols"`
-}
-
-func handleWebsocket(w http.ResponseWriter, r *http.Request, factory SessionFactory) {
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Printf("Failed to upgrade websocket: %v", err)
-		return
-	}
-	defer conn.Close()
-
-	term, err := factory()
-	if err != nil {
-		log.Printf("Failed to create terminal session: %v", err)
-		conn.WriteMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error()))
-		return
-	}
-	defer term.Close()
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	// Terminal -> Websocket (Binary)
-	go func() {
-		defer wg.Done()
-		buf := make([]byte, 4096)
-		for {
-			n, err := term.Read(buf)
-			if err != nil {
-				if err != io.EOF {
-					log.Printf("Read from terminal failed: %v", err)
-				}
-				break
-			}
-			err = conn.WriteMessage(websocket.BinaryMessage, buf[:n])
-			if err != nil {
-				log.Printf("Write to websocket failed: %v", err)
-				break
-			}
-		}
-	}()
-
-	// Websocket -> Terminal (Binary) & Control (Text)
-	go func() {
-		defer wg.Done()
-		for {
-			messageType, data, err := conn.ReadMessage()
-			if err != nil {
-				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-					log.Printf("Websocket closed unexpected: %v", err)
-				}
-				break
-			}
-
-			if messageType == websocket.BinaryMessage {
-				_, err = term.Write(data)
-				if err != nil {
-					log.Printf("Write to terminal failed: %v", err)
-					break
-				}
-			} else if messageType == websocket.TextMessage {
-				var msg resizeMsg
-				if err := json.Unmarshal(data, &msg); err == nil {
-					if msg.Type == "resize" {
-						term.Resize(msg.Rows, msg.Cols)
-					}
-				}
-			}
-		}
-	}()
-
-	wg.Wait()
 }
 
 // OSCommandTerminal is a concrete implementation of Terminal using os/exec and PTY.
