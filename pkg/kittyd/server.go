@@ -59,14 +59,20 @@ func Start(cfg Config) error {
 	// Fallback to static file server for all other paths
 	r.NoRoute(gin.WrapH(http.FileServer(frontend.GetFileSystem())))
 
+	// Default address to :8080 (IPv4 and IPv6) if not provided
+	addr := cfg.Address
+	if addr == "" {
+		addr = ":8080"
+	}
+
 	srv := &http.Server{
-		Addr:    cfg.Address,
+		Addr:    addr,
 		Handler: r,
 	}
 
 	// Service connections in a goroutine
 	go func() {
-		log.Printf("Listening on %s...", cfg.Address)
+		log.Printf("Listening on %s...", addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("listen: %s\n", err)
 		}
