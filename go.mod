@@ -5,6 +5,7 @@ go 1.23.0
 require (
 	github.com/creack/pty v1.1.24
 	github.com/gin-gonic/gin v1.11.0
+	github.com/ginmills/ginmill v1.1.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/stretchr/testify v1.11.1
 )

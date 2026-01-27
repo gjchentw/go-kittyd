@@ -15,10 +15,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/gjchentw/go-kittyd/frontend"
-
 	"github.com/creack/pty"
 	"github.com/gin-gonic/gin"
+	"github.com/ginmills/ginmill"
 	"github.com/gorilla/websocket"
 )
 
@@ -51,13 +50,16 @@ var upgrader = websocket.Upgrader{
 func Start(cfg Config) error {
 	r := gin.Default()
 
-	// Serve websockets
-	r.GET("/ws", func(c *gin.Context) {
-		handleWebsocket(c.Writer, c.Request, cfg.SessionFactory)
-	})
+	// Use IKittyd and Features internally to avoid duplication
+	k := New(cfg.SessionFactory)
+	features := Features(k)
+	s := &ginmill.Server{Engine: r}
+	s.With(features)
 
-	// Fallback to static file server for all other paths
-	r.NoRoute(gin.WrapH(http.FileServer(frontend.GetFileSystem())))
+	// Convenience redirect for demo
+	r.GET("/", func(c *gin.Context) {
+		c.Redirect(http.StatusMovedPermanently, "/dist/")
+	})
 
 	// Default address to :8080 (IPv4 and IPv6) if not provided
 	addr := cfg.Address
@@ -80,10 +82,6 @@ func Start(cfg Config) error {
 
 	// Wait for interrupt signal to gracefully shutdown the server
 	quit := make(chan os.Signal, 1)
-	// kill (no param) default send syscall.SIGTERM
-	// kill -2 is syscall.SIGINT
-	// kill -9 is syscall.SIGKILL but can't be caught
-	// kill -1 is syscall.SIGHUP
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 	for {
