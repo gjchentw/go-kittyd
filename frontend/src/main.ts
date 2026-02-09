@@ -1,4 +1,4 @@
-import { Terminal } from 'ghostty-web';
+import { init, Terminal } from 'ghostty-web';
 
 // Initialize WebSocket
 const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -8,7 +8,7 @@ socket.binaryType = 'arraybuffer';
 
 async function startTerminal() {
   try {
-    // await init(); // init is not exported
+    await init();
 
 
     const term = new Terminal({
