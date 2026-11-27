@@ -1,11 +1,15 @@
 package kittyd
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"math"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,13 +17,13 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/creack/pty"
 	"github.com/gin-gonic/gin"
 	"github.com/ginmills/ginmill"
-	"github.com/gjchentw/go-kittyd/frontend"
 	"github.com/gorilla/websocket"
+
+	"github.com/gjchentw/go-kittyd/frontend"
 )
 
 // Terminal defines the interface for a terminal session.
@@ -33,7 +37,7 @@ type SessionFactory func() (Terminal, error)
 
 // Logger defines a simple interface for logging, compatible with std log and zerolog.
 type Logger interface {
-	Printf(format string, v ...interface{})
+	Printf(format string, v ...any)
 }
 
 type Config struct {
@@ -63,86 +67,128 @@ func getConfig(cfg Config) Config {
 }
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
+	CheckOrigin: func(_ *http.Request) bool {
 		return true
 	},
 }
 
+func (cfg Config) logger() Logger {
+	if cfg.Logger != nil {
+		return cfg.Logger
+	}
+	return log.Default()
+}
+
 // HandleWebsocket for GET /ws (WebSocket terminal)
 func (cfg Config) HandleWebsocket(c *gin.Context) {
+	logger := cfg.logger()
+
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		log.Printf("Failed to upgrade websocket: %v", err)
+		logger.Printf("Failed to upgrade websocket: %v", err)
 		return
 	}
-	defer conn.Close()
 
 	if cfg.SessionFactory == nil {
-		cfg.Logger.Printf("SessionFactory is nil")
+		logger.Printf("SessionFactory is nil")
+		if cerr := conn.Close(); cerr != nil {
+			logger.Printf("Failed to close websocket: %v", cerr)
+		}
 		return
 	}
 
 	term, err := cfg.SessionFactory()
 	if err != nil {
-		cfg.Logger.Printf("Failed to create terminal session: %v", err)
-		conn.WriteMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error()))
+		logger.Printf("Failed to create terminal session: %v", err)
+		if werr := conn.WriteMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error())); werr != nil {
+			logger.Printf("Failed to write error message to websocket: %v", werr)
+		}
+		if cerr := conn.Close(); cerr != nil {
+			logger.Printf("Failed to close websocket: %v", cerr)
+		}
 		return
 	}
-	defer term.Close()
+
+	closeSession := sync.OnceFunc(func() {
+		if cerr := term.Close(); cerr != nil && !errors.Is(cerr, os.ErrClosed) {
+			logger.Printf("Failed to close terminal: %v", cerr)
+		}
+		if cerr := conn.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			logger.Printf("Failed to close websocket: %v", cerr)
+		}
+	})
+	defer closeSession()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
 
-	// Terminal -> Websocket (Binary)
 	go func() {
 		defer wg.Done()
-		buf := make([]byte, 4096)
-		for {
-			n, err := term.Read(buf)
-			if err != nil {
-				if err != io.EOF {
-					log.Printf("Read from terminal failed: %v", err)
-				}
-				break
-			}
-			err = conn.WriteMessage(websocket.BinaryMessage, buf[:n])
-			if err != nil {
-				log.Printf("Write to websocket failed: %v", err)
-				break
-			}
-		}
+		defer closeSession()
+		pumpTerminalToWS(term, conn, logger)
 	}()
 
-	// Websocket -> Terminal (Binary) & Control (Text)
 	go func() {
 		defer wg.Done()
-		for {
-			messageType, data, err := conn.ReadMessage()
-			if err != nil {
-				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-					log.Printf("Websocket closed unexpected: %v", err)
-				}
-				break
-			}
-
-			if messageType == websocket.BinaryMessage {
-				_, err = term.Write(data)
-				if err != nil {
-					cfg.Logger.Printf("Write to terminal failed: %v", err)
-					break
-				}
-			} else if messageType == websocket.TextMessage {
-				var msg resizeMsg
-				if err := json.Unmarshal(data, &msg); err == nil {
-					if msg.Type == "resize" {
-						term.Resize(msg.Rows, msg.Cols)
-					}
-				}
-			}
-		}
+		defer closeSession()
+		pumpWSToTerminal(conn, term, logger)
 	}()
 
 	wg.Wait()
+}
+
+func pumpTerminalToWS(term Terminal, conn *websocket.Conn, logger Logger) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := term.Read(buf)
+		if n > 0 {
+			if werr := conn.WriteMessage(websocket.BinaryMessage, buf[:n]); werr != nil {
+				logger.Printf("Write to websocket failed: %v", werr)
+				return
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
+				logger.Printf("Read from terminal failed: %v", err)
+			}
+			return
+		}
+	}
+}
+
+func pumpWSToTerminal(conn *websocket.Conn, term Terminal, logger Logger) {
+	for {
+		messageType, data, err := conn.ReadMessage()
+		if err != nil {
+			if websocket.IsUnexpectedCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+				logger.Printf("Websocket closed unexpected: %v", err)
+			}
+			return
+		}
+
+		switch messageType {
+		case websocket.BinaryMessage:
+			if _, err := term.Write(data); err != nil {
+				logger.Printf("Write to terminal failed: %v", err)
+				return
+			}
+		case websocket.TextMessage:
+			handleControlMessage(data, term, logger)
+		}
+	}
+}
+
+func handleControlMessage(data []byte, term Terminal, logger Logger) {
+	var msg resizeMsg
+	if err := json.Unmarshal(data, &msg); err != nil {
+		return
+	}
+	if msg.Type != "resize" {
+		return
+	}
+	if err := term.Resize(msg.Rows, msg.Cols); err != nil {
+		logger.Printf("Resize terminal failed: %v", err)
+	}
 }
 
 // HandleDist for GET /dist/*filepath (Ghostty assets)
@@ -152,11 +198,9 @@ func (cfg Config) HandleDist(c *gin.Context) {
 	staticServer.ServeHTTP(c.Writer, c.Request)
 }
 
-// Start initializes and runs the kittyd server.
-// It handles POSIX signals:
-// - SIGINT, SIGTERM: Graceful shutdown.
-// - SIGHUP: Trigger OnReload callback.
-func Start(addr string, cfg Config) error {
+const defaultReadHeaderTimeout = 10 * time.Second
+
+func newStandaloneServer(addr string, cfg Config) *http.Server {
 	r := gin.Default()
 
 	// Use IKittyd and Features internally to avoid duplication
@@ -171,20 +215,26 @@ func Start(addr string, cfg Config) error {
 	})
 
 	// Default address to :8080 (IPv4 and IPv6) if not provided
-	if addr == "" {
-		addr = ":8080"
-	}
+	addr = cmp.Or(addr, ":8080")
 
+	return &http.Server{
+		Addr:              addr,
+		Handler:           r,
+		ReadHeaderTimeout: defaultReadHeaderTimeout,
+	}
+}
+
+// Start initializes and runs the kittyd server.
+// It handles POSIX signals:
+// - SIGINT, SIGTERM: Graceful shutdown.
+// - SIGHUP: Trigger OnReload callback.
+func Start(addr string, cfg Config) error {
 	cfg = getConfig(cfg)
-
-	srv := &http.Server{
-		Addr:    addr,
-		Handler: r,
-	}
+	srv := newStandaloneServer(addr, cfg)
 
 	// Service connections in a goroutine
 	go func() {
-		cfg.Logger.Printf("Listening on %s...", addr)
+		cfg.Logger.Printf("Listening on %s...", srv.Addr)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			cfg.Logger.Printf("listen: %s\n", err)
 		}
@@ -193,6 +243,7 @@ func Start(addr string, cfg Config) error {
 	// Wait for interrupt signal to gracefully shutdown the server
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(quit)
 
 	for {
 		sig := <-quit
@@ -208,9 +259,9 @@ func Start(addr string, cfg Config) error {
 			// The context is used to inform the server it has 5 seconds to finish
 			// the request it is currently handling
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-
-			if err := srv.Shutdown(ctx); err != nil {
+			err := srv.Shutdown(ctx)
+			cancel()
+			if err != nil {
 				cfg.Logger.Printf("Server forced to shutdown: %v", err)
 				return err
 			}
@@ -250,27 +301,31 @@ func (t *OSCommandTerminal) Write(p []byte) (int, error) {
 }
 
 func (t *OSCommandTerminal) Close() error {
-	_ = t.ptmx.Close()
-	_ = t.cmd.Process.Kill()
-	return t.cmd.Wait()
+	var errs []error
+	if t.ptmx != nil {
+		if err := t.ptmx.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
+	if t.cmd != nil && t.cmd.Process != nil {
+		if err := t.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			errs = append(errs, err)
+		}
+	}
+	if t.cmd != nil {
+		if err := t.cmd.Wait(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (t *OSCommandTerminal) Resize(rows, cols int) error {
-	ws := struct {
-		Row uint16
-		Col uint16
-		X   uint16
-		Y   uint16
-	}{uint16(rows), uint16(cols), 0, 0}
-
-	_, _, errno := syscall.Syscall(
-		syscall.SYS_IOCTL,
-		t.ptmx.Fd(),
-		syscall.TIOCSWINSZ,
-		uintptr(unsafe.Pointer(&ws)),
-	)
-	if errno != 0 {
-		return errno
+	if rows <= 0 || cols <= 0 || rows > math.MaxUint16 || cols > math.MaxUint16 {
+		return fmt.Errorf("invalid terminal size: rows=%d, cols=%d", rows, cols)
 	}
-	return nil
+	return pty.Setsize(t.ptmx, &pty.Winsize{
+		Rows: uint16(rows),
+		Cols: uint16(cols),
+	})
 }

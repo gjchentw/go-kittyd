@@ -36,6 +36,6 @@ func (t *EchoTerminal) Close() error {
 }
 
 // Resize is a no-op for EchoTerminal.
-func (t *EchoTerminal) Resize(rows, cols int) error {
+func (t *EchoTerminal) Resize(_, _ int) error {
 	return nil
 }
