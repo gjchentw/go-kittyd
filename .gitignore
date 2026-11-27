@@ -14,3 +14,10 @@ frontend/.vite/
 
 # Go
 vendor/
+
+# Coverage & Go workspace
+.coverage/
+coverage.out
+coverage.html
+go.work
+go.work.sum
