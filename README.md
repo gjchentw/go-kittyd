@@ -3,14 +3,15 @@
 [![Go Test](https://github.com/gjchentw/go-kittyd/actions/workflows/test.yml/badge.svg)](https://github.com/gjchentw/go-kittyd/actions/workflows/test.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/gjchentw/go-kittyd.svg)](https://pkg.go.dev/github.com/gjchentw/go-kittyd/pkg/kittyd)
 
-**kittyd** is a ready-to-use full-stack terminal access package for Go. It integrates the high-performance [Ghostty WASM](https://github.com/ghostty-org/ghostty) frontend with a powerful Go backend, allowing you to easily add robust web terminal capabilities to any Go application.
+**kittyd** is a ready-to-use full-stack terminal access package for Go. It embeds an [`@xterm/xterm` v6](https://xtermjs.org/) web terminal frontend (with `FitAddon`, `Unicode11Addon`, `WebglAddon` + automatic DOM fallback, and offline `Sarasa Fixed TC` 2:1 CJK monospace webfont chunks) paired with a backend-agnostic Go WebSocket server, allowing you to easily add robust web terminal capabilities to any Go application.
 
 ## Features
 
 - **Gin Integration**: Built-in support for the Gin web framework via [ginmill](https://github.com/ginmills/ginmill).
 - **Standalone Mode**: Quickly launch a dedicated terminal server with graceful shutdown and signal handling.
-- **Embedded Assets**: Frontend assets are embedded in the Go binary for zero-configuration deployment.
-- **Customizable**: Flexible configuration for terminal session factories, static assets, and logging.
+- **Embedded Assets & Offline CJK WebFont**: Pre-built `@xterm/xterm` v6 assets and `Sarasa Fixed TC` `unicode-range` WOFF2 chunks are embedded in the Go binary via `go:embed` — zero Node.js and zero external CDN required.
+- **Secure WebSocket Defaults**: Same-origin WebSocket upgrade validation by default, customizable via `Config.CheckOrigin`.
+- **Customizable**: Flexible configuration for terminal session factories, static assets, origin checks, and logging.
 - **Signal Handling**: Supports `SIGHUP` for configuration reload and `SIGINT/SIGTERM` for graceful shutdown.
 
 ## Installation
@@ -29,7 +30,8 @@ Integrate `kittyd` into an existing Gin application as a modular feature.
 package main
 
 import (
-    "log"
+    "net/http"
+
     "github.com/gin-gonic/gin"
     "github.com/ginmills/ginmill"
     "github.com/gjchentw/go-kittyd/pkg/kittyd"
@@ -38,11 +40,15 @@ import (
 func main() {
     r := gin.Default()
 
-    // 1. Create Config (optional, defaults to EchoTerminal if nil)
+    // 1. Create Config (optional, defaults to EchoTerminal & same-origin WebSocket checks)
     cfg := kittyd.Config{
         SessionFactory: func() (kittyd.Terminal, error) {
-            // Return your terminal implementation here (e.g., PTY or SSH)
+            // Return your terminal implementation here (e.g., PTY, TUI, or SSH)
             return kittyd.NewEchoTerminal(), nil
+        },
+        // Optional: override same-origin default when serving frontend from another origin
+        CheckOrigin: func(r *http.Request) bool {
+            return r.Header.Get("Origin") == "https://app.example.com"
         },
     }
 
@@ -94,24 +100,25 @@ func main() {
 
 The `Config` struct allows you to customize the server's behavior:
 
-| Field            | Type                       | Description                                        | Default                 |
-| :--------------- | :------------------------- | :------------------------------------------------- | :---------------------- |
-| `SessionFactory` | `func() (Terminal, error)` | Factory function to create a new terminal session. | `NewEchoTerminal()`     |
-| `OnReload`       | `func()`                   | Callback function triggered by `SIGHUP` signal.    | `nil`                   |
-| `Dist`           | `http.FileSystem`          | Filesystem for serving frontend assets.            | Embedded Ghostty assets |
-| `Logger`         | `Logger`                   | Logger interface for server logs.                  | `log.Default()`         |
+| Field            | Type                           | Description                                               | Default                                         |
+| :--------------- | :----------------------------- | :-------------------------------------------------------- | :---------------------------------------------- |
+| `SessionFactory` | `func() (Terminal, error)`     | Factory function to create a new terminal session.        | `NewEchoTerminal()`                             |
+| `OnReload`       | `func()`                       | Callback function triggered by `SIGHUP` signal.           | `nil`                                           |
+| `Dist`           | `http.FileSystem`              | Filesystem for serving frontend assets.                   | Embedded `@xterm/xterm` v6 + `Sarasa Fixed TC`  |
+| `Logger`         | `Logger`                       | Logger interface for server logs.                         | `log.Default()`                                 |
+| `CheckOrigin`    | `func(r *http.Request) bool`   | Origin check for `GET /ws` WebSocket upgrades.            | Same-origin check (`gorilla/websocket` default) |
 
 ## Development
 
 ### Prerequisites
 
-- Go 1.23+
-- Node.js & npm (for frontend changes)
+- Go 1.24+
+- Node.js 22+ & npm (only when modifying `frontend/`)
 
 ### Running tests
 
 ```bash
-go test -v ./pkg/kittyd/...
+make check
 ```
 
 ## License

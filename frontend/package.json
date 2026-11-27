@@ -1,18 +1,24 @@
 {
   "name": "kittyd-frontend",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  },
-  "devDependencies": {
-    "typescript": "^5.2.2",
-    "vite": "^5.2.0"
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "prepare-fonts": "node scripts/prepare-fonts.mjs"
   },
   "dependencies": {
-    "ghostty-web": "^0.4.0"
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-unicode11": "^0.9.0",
+    "@xterm/addon-webgl": "^0.19.0",
+    "@xterm/xterm": "^6.0.0"
+  },
+  "devDependencies": {
+    "cn-font-split": "^8.0.0",
+    "typescript": "^5.9.3",
+    "vite": "^6.3.5"
   }
 }

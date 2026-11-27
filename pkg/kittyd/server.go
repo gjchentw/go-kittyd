@@ -44,10 +44,13 @@ type Config struct {
 	SessionFactory SessionFactory
 	// OnReload is called when SIGHUP is received.
 	OnReload func()
-	// Dist is the filesystem for static assets (Ghostty).
+	// Dist is the filesystem for static assets (Ghostty / xterm.js frontend assets).
 	Dist http.FileSystem
 	// Logger is the logger instance.
 	Logger Logger
+	// CheckOrigin validates the WebSocket upgrade request Origin header.
+	// When nil, gorilla/websocket's default same-origin check is enforced.
+	CheckOrigin func(r *http.Request) bool
 }
 
 // getConfig returns a Config with default values if they are not provided.
@@ -66,12 +69,6 @@ func getConfig(cfg Config) Config {
 	return cfg
 }
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(_ *http.Request) bool {
-		return true
-	},
-}
-
 func (cfg Config) logger() Logger {
 	if cfg.Logger != nil {
 		return cfg.Logger
@@ -83,6 +80,9 @@ func (cfg Config) logger() Logger {
 func (cfg Config) HandleWebsocket(c *gin.Context) {
 	logger := cfg.logger()
 
+	upgrader := websocket.Upgrader{
+		CheckOrigin: cfg.CheckOrigin,
+	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		logger.Printf("Failed to upgrade websocket: %v", err)

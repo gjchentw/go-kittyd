@@ -25,11 +25,11 @@ Project instructions and workflow orchestration for `go-kittyd`.
    - MUST remain a reusable Web + WSS terminal adapter (usable by `go-qkmj`, telnet services, and other Go apps).
    - MUST NOT contain game-specific or downstream-specific logic; all backends integrate solely through `kittyd.Terminal` (`io.ReadWriteCloser` + `Resize(rows, cols int) error`) and `SessionFactory`.
 2. **Frontend Assets & Compatibility**:
-   - Default web terminal uses modern `ghostty-web` (Ghostty WASM) while keeping an `xterm.js`-compatible frontend boundary so alternative frontends remain swappable.
-   - Pre-built frontend assets MUST be embedded via `go:embed` so downstream Go consumers never require Node.js to build.
+   - Default web terminal uses `@xterm/xterm` v6 (`FitAddon`, `Unicode11Addon`, `WebglAddon` with DOM fallback, `customGlyphs: true`, `rescaleOverlappingGlyphs: true`, `lineHeight: 1.0`) paired with offline embedded `Sarasa Fixed TC` (`unicode-range` WOFF2 chunks) for strict 2:1 CJK alignment and CJK IME reliability; alternative frontends remain swappable via `Config.Dist`.
+   - Pre-built frontend assets (including offline webfont chunks) MUST be embedded via `go:embed` with zero external CDN dependencies so downstream Go consumers never require Node.js to build.
    - Any WebSocket control message change (e.g., `resize` JSON schema) MUST stay synchronized between frontend and backend and be documented in OpenSpec.
 3. **Connection Lifecycle & Security Baseline**:
-   - WebSocket origin checks MUST be configurable (avoid unconditional allow-all defaults in production).
+   - WebSocket origin checks MUST default to same-origin validation and remain configurable via `Config.CheckOrigin` (avoid unconditional allow-all defaults in production).
    - `http.Server` MUST configure `ReadHeaderTimeout`; `Resize` MUST validate bounds to prevent integer overflow.
    - Closing a WebSocket or terminal MUST cleanly terminate all read/write goroutines and child processes with zero leaks under `-race`.
 4. **Ginmill Contract Stability**:

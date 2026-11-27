@@ -487,3 +487,107 @@ func TestCustomDistFileSystemOverride(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "custom-frontend-asset", string(body))
 }
+
+func TestWebSocket_DefaultSameOriginProtection(t *testing.T) {
+	t.Parallel()
+
+	var factoryCalls atomic.Int32
+	wsURL, handlerDone := startWSServer(t, kittyd.Config{
+		Logger: &testLogger{},
+		SessionFactory: func() (kittyd.Terminal, error) {
+			factoryCalls.Add(1)
+			return kittyd.NewEchoTerminal(), nil
+		},
+	})
+
+	// 1. Missing Origin header (non-browser client) is allowed.
+	connNoOrigin := dialWS(t, wsURL)
+	require.NoError(t, connNoOrigin.WriteMessage(websocket.BinaryMessage, []byte("no-origin")))
+	_, data, err := connNoOrigin.ReadMessage()
+	require.NoError(t, err)
+	assert.Equal(t, []byte("no-origin"), data)
+	require.NoError(t, connNoOrigin.Close())
+	waitDone(t, handlerDone, "no-origin session should exit cleanly")
+	assert.Equal(t, int32(1), factoryCalls.Load())
+
+	// 2. Same-origin header is allowed.
+	sameOrigin := "http" + strings.TrimPrefix(strings.TrimSuffix(wsURL, "/ws"), "ws")
+	sameHeader := http.Header{"Origin": []string{sameOrigin}}
+	connSame, respSame, err := websocket.DefaultDialer.DialContext(t.Context(), wsURL, sameHeader)
+	require.NoError(t, err)
+	if respSame != nil && respSame.Body != nil {
+		require.NoError(t, respSame.Body.Close())
+	}
+	require.NoError(t, connSame.WriteMessage(websocket.BinaryMessage, []byte("same-origin")))
+	_, data, err = connSame.ReadMessage()
+	require.NoError(t, err)
+	assert.Equal(t, []byte("same-origin"), data)
+	require.NoError(t, connSame.Close())
+	waitDone(t, handlerDone, "same-origin session should exit cleanly")
+	assert.Equal(t, int32(2), factoryCalls.Load())
+
+	// 3. Cross-origin header is rejected with 403 Forbidden and never calls SessionFactory.
+	crossHeader := http.Header{"Origin": []string{"https://evil.example"}}
+	connCross, respCross, err := websocket.DefaultDialer.DialContext(t.Context(), wsURL, crossHeader)
+	if connCross != nil {
+		if cerr := connCross.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			t.Logf("close unexpected cross-origin conn: %v", cerr)
+		}
+	}
+	require.Error(t, err)
+	require.NotNil(t, respCross)
+	if respCross.Body != nil {
+		require.NoError(t, respCross.Body.Close())
+	}
+	assert.Equal(t, http.StatusForbidden, respCross.StatusCode)
+	waitDone(t, handlerDone, "rejected cross-origin handler should return immediately")
+	assert.Equal(t, int32(2), factoryCalls.Load())
+}
+
+func TestWebSocket_CustomCheckOrigin(t *testing.T) {
+	t.Parallel()
+
+	var factoryCalls atomic.Int32
+	wsURL, handlerDone := startWSServer(t, kittyd.Config{
+		Logger: &testLogger{},
+		SessionFactory: func() (kittyd.Terminal, error) {
+			factoryCalls.Add(1)
+			return kittyd.NewEchoTerminal(), nil
+		},
+		CheckOrigin: func(r *http.Request) bool {
+			return r.Header.Get("Origin") == "https://app.example"
+		},
+	})
+
+	// 1. Allowlisted origin succeeds.
+	allowedHeader := http.Header{"Origin": []string{"https://app.example"}}
+	connAllowed, respAllowed, err := websocket.DefaultDialer.DialContext(t.Context(), wsURL, allowedHeader)
+	require.NoError(t, err)
+	if respAllowed != nil && respAllowed.Body != nil {
+		require.NoError(t, respAllowed.Body.Close())
+	}
+	require.NoError(t, connAllowed.WriteMessage(websocket.BinaryMessage, []byte("allowed")))
+	_, data, err := connAllowed.ReadMessage()
+	require.NoError(t, err)
+	assert.Equal(t, []byte("allowed"), data)
+	require.NoError(t, connAllowed.Close())
+	waitDone(t, handlerDone, "allowlisted origin session should exit cleanly")
+	assert.Equal(t, int32(1), factoryCalls.Load())
+
+	// 2. Non-allowlisted origin (even same-origin) is rejected with 403 Forbidden.
+	deniedHeader := http.Header{"Origin": []string{"https://other.example"}}
+	connDenied, respDenied, err := websocket.DefaultDialer.DialContext(t.Context(), wsURL, deniedHeader)
+	if connDenied != nil {
+		if cerr := connDenied.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			t.Logf("close unexpected denied conn: %v", cerr)
+		}
+	}
+	require.Error(t, err)
+	require.NotNil(t, respDenied)
+	if respDenied.Body != nil {
+		require.NoError(t, respDenied.Body.Close())
+	}
+	assert.Equal(t, http.StatusForbidden, respDenied.StatusCode)
+	waitDone(t, handlerDone, "denied origin handler should return immediately")
+	assert.Equal(t, int32(1), factoryCalls.Load())
+}

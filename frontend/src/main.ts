@@ -1,114 +1,145 @@
-import { init, Terminal } from 'ghostty-web';
+import '@xterm/xterm/css/xterm.css';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
+import { WebglAddon } from '@xterm/addon-webgl';
 
-// Initialize WebSocket
-const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-const wsUrl = `${protocol}//${window.location.host}/ws`;
-const socket = new WebSocket(wsUrl);
-socket.binaryType = 'arraybuffer';
+const FONT_FAMILY = "'Sarasa Fixed TC', monospace";
+const FONT_SIZE = 16;
+const FONT_LOAD_TIMEOUT_MS = 1500;
 
-async function startTerminal() {
+async function waitForFonts(timeoutMs: number): Promise<void> {
+  if (!('fonts' in document)) {
+    return;
+  }
+
+  const loadPromise = Promise.allSettled([
+    document.fonts.load(`400 ${FONT_SIZE}px "Sarasa Fixed TC"`),
+    document.fonts.load(`700 ${FONT_SIZE}px "Sarasa Fixed TC"`),
+    document.fonts.ready,
+  ]);
+
+  await Promise.race([
+    loadPromise,
+    new Promise<void>((resolve) => {
+      window.setTimeout(resolve, timeoutMs);
+    }),
+  ]);
+}
+
+function attachWebglWithFallback(term: Terminal): void {
   try {
-    await init();
-
-
-    const term = new Terminal({
-      fontSize: 14,
-      theme: {
-        background: '#1a1b26',
-        foreground: '#a9b1d6',
-      },
+    const webglAddon = new WebglAddon();
+    webglAddon.onContextLoss(() => {
+      webglAddon.dispose();
     });
-
-    const elem = document.getElementById('terminal');
-    if (!elem) return;
-
-    // Open terminal
-    term.open(elem);
-
-    // WebSocket -> Terminal
-    socket.onmessage = async (event) => {
-        if (event.data instanceof ArrayBuffer) {
-           term.write(new Uint8Array(event.data));
-        } else if (typeof event.data === 'string') {
-           // Maybe handle text control messages from server if any?
-           // Currently server sends text only on error, or PTY data is binary.
-           // Ghostty might expect strings for write? API says term.write(data)
-           term.write(event.data);
-        }
-    };
-
-    socket.onopen = () => {
-       // Send initial resize if possible, or wait for resize event
-       // term.resize(cols, rows) might trigger onResize?
-    };
-    
-    socket.onclose = () => {
-        term.write("\r\nConnection closed.\r\n");
-    };
-
-    // Terminal -> WebSocket
-    term.onData((data) => {
-        if (socket.readyState === WebSocket.OPEN) {
-            const encoder = new TextEncoder();
-            socket.send(encoder.encode(data));
-        }
-    });
-
-    // Handle Resize
-    // Note: Verify if 'term' has onResize or appropriate event in ghostty-web
-    // Assuming xterm-like API or checking documentation (simulated here)
-    // If not standard, we might need a ResizeObserver on the container.
-    
-    // For now, let's assume we can attach a ResizeObserver to the element to trigger resize
-    // because ghostty-web API details are sparse in the prompt.
-    // However, if term.open() handles layout, it might strictly follow the container.
-    
-    const resizeObserver = new ResizeObserver((entries) => {
-        for (const entry of entries) {
-            if (entry.target === elem) {
-                // We need to tell the terminal to resize its internal grid
-                // term.resize() might be the method.
-                // And then we need to report the new Cols/Rows to backend.
-                // Since I don't have the exact API for 'term.resize' or 'term.reportSize', 
-                // I will try to infer or use a generic approach if possible.
-                
-                // Let's assume term.resize(width, height) or it fits automatically?
-                // The snippet didn't show resize. 
-                // I will add a TODO or try to inspect 'term'.
-                
-                // If term.fit() exists (like xterm-addon-fit), we'd use that.
-                // Assuming manual resize isn't needed for the canvas if it's responsive.
-                // BUT we DO need to tell the backend about Cols/Rows.
-                
-                // PROVISIONAL: Calculate cols/rows based on font size or use term.cols/term.rows if exposed.
-                if (term.cols && term.rows) {
-                     sendResize(term.rows, term.cols);
-                }
-            }
-        }
-    });
-    resizeObserver.observe(elem);
-
-    // If ghostty-web exposes an event for size change:
-    if (typeof term.onResize === 'function') {
-        term.onResize((size: {cols: number, rows: number}) => {
-             sendResize(size.rows, size.cols);
-        });
-    }
-
-  } catch (err) {
-    console.error("Failed to init ghostty:", err);
+    term.loadAddon(webglAddon);
+  } catch {
+    // Gracefully fall back to xterm.js default DOM renderer.
   }
 }
 
-function sendResize(rows: number, cols: number) {
-    if (socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({
-            type: 'resize',
-            rows: rows,
-            cols: cols
-        }));
+async function startTerminal(): Promise<void> {
+  const elem = document.getElementById('terminal');
+  if (!elem) {
+    return;
+  }
+
+  await waitForFonts(FONT_LOAD_TIMEOUT_MS);
+
+  const term = new Terminal({
+    fontFamily: FONT_FAMILY,
+    fontSize: FONT_SIZE,
+    lineHeight: 1.0,
+    customGlyphs: true,
+    rescaleOverlappingGlyphs: true,
+    allowProposedApi: true,
+    theme: {
+      background: '#1a1b26',
+      foreground: '#a9b1d6',
+    },
+  });
+
+  const fitAddon = new FitAddon();
+  term.loadAddon(fitAddon);
+
+  const unicode11Addon = new Unicode11Addon();
+  term.loadAddon(unicode11Addon);
+  term.unicode.activeVersion = '11';
+
+  term.open(elem);
+  attachWebglWithFallback(term);
+  fitAddon.fit();
+  term.focus();
+
+  if ('fonts' in document) {
+    document.fonts.addEventListener('loadingdone', () => {
+      term.clearTextureAtlas();
+    });
+  }
+
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsUrl = `${protocol}//${window.location.host}/ws`;
+  const socket = new WebSocket(wsUrl);
+  socket.binaryType = 'arraybuffer';
+
+  const encoder = new TextEncoder();
+
+  const sendResize = (rows: number, cols: number): void => {
+    if (socket.readyState === WebSocket.OPEN && rows > 0 && cols > 0) {
+      socket.send(
+        JSON.stringify({
+          type: 'resize',
+          rows,
+          cols,
+        })
+      );
     }
+  };
+
+  let resizeFrame = 0;
+  const scheduleFit = (): void => {
+    if (resizeFrame !== 0) {
+      return;
+    }
+    resizeFrame = window.requestAnimationFrame(() => {
+      resizeFrame = 0;
+      fitAddon.fit();
+    });
+  };
+
+  socket.onopen = () => {
+    fitAddon.fit();
+    sendResize(term.rows, term.cols);
+  };
+
+  socket.onmessage = (event: MessageEvent) => {
+    if (event.data instanceof ArrayBuffer) {
+      term.write(new Uint8Array(event.data));
+    } else if (typeof event.data === 'string') {
+      term.write(event.data);
+    }
+  };
+
+  socket.onclose = () => {
+    term.write('\r\nConnection closed.\r\n');
+  };
+
+  term.onData((data: string) => {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(encoder.encode(data));
+    }
+  });
+
+  term.onResize(({ rows, cols }) => {
+    sendResize(rows, cols);
+  });
+
+  const resizeObserver = new ResizeObserver(() => {
+    scheduleFit();
+  });
+  resizeObserver.observe(elem);
+  window.addEventListener('resize', scheduleFit);
 }
 
-startTerminal();
+void startTerminal();
