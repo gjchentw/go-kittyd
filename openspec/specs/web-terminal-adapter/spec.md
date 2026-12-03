@@ -109,7 +109,7 @@
 - **THEN** `Resize` 回傳明確錯誤而不執行溢位轉型或底層系統呼叫
 
 ### Requirement: 瀏覽器終端引擎與 2:1 CJK 等寬字型呈現
-系統內嵌的預設瀏覽器前端 MUST 使用 `@xterm/xterm` v6（搭配 `FitAddon`、`Unicode11Addon`、`WebglAddon` 自動退回 DOM、`customGlyphs`、`rescaleOverlappingGlyphs` 與 `lineHeight: 1.0`）與內嵌嚴格 2:1 繁體中文等寬字型（`Sarasa Fixed TC` Regular 與 Bold `unicode-range` WOFF2 分片）；啟動時 MUST 等待字型就緒後再初始化終端量測格寬，於後續字型分片載入完成時更新字元圖集，並於連線就緒及容器尺寸變更時自動發送 JSON `resize` 控制訊息。
+系統內嵌的預設瀏覽器前端 MUST 使用 `@xterm/xterm` v6（搭配 `FitAddon`、`Unicode11Addon`、`WebglAddon` 自動退回 DOM、`customGlyphs`、`rescaleOverlappingGlyphs` 與 `lineHeight: 1.0`）與內嵌嚴格 2:1 繁體中文等寬字型（`Sarasa Fixed TC` Regular 與 Bold `unicode-range` WOFF2 分片）；前端建置 MUST 明確指定 `ES2022` 目標並使用修正邏輯賦值降級缺陷之建置工具鏈，確保嚴格 ESM 執行期處理 DECRQM 模式查詢（`CSI ? Ps $ p`）時不拋 `ReferenceError` 且正常回覆 DECRPM，不凍結寫入佇列；啟動時 MUST 等待字型就緒、於分片載入時更新圖集，並於連線就緒及尺寸變更時送出 JSON `resize`。
 
 #### Scenario: 字型就緒後初始化終端並維持 2:1 等寬對齊
 - **WHEN** 瀏覽器開啟 `/dist/` 載入預設終端頁面
@@ -122,6 +122,14 @@
 #### Scenario: WebGL 不可用時自動降級至 DOM 渲染
 - **WHEN** 用戶端瀏覽器環境不支援 WebGL2 或 WebGL context 遺失
 - **THEN** 前端自動退回 `@xterm/xterm` 預設 DOM 渲染器，終端串流、中文輸入與縮放功能維持正常運作
+
+#### Scenario: 處理 DECRQM 模式查詢不拋例外並正常回覆 DECRPM
+- **WHEN** 後端於 WebSocket 建立後立即送出 DECRQM 私人模式查詢（例如 `ESC[?2026$p`、`ESC[?2027$p`）及後續終端畫面資料
+- **THEN** 瀏覽器嚴格 ESM 環境下 `InputHandler.requestMode` 不拋出 `ReferenceError` 或任何未捕獲例外，終端透過 WebSocket 回覆對應 DECRPM（`ESC[?2026;<n>$y`、`ESC[?2027;<n>$y`），且 `WriteBuffer` 持續正常解析並渲染後續畫面資料
+
+#### Scenario: 內嵌前端建置產物不含未宣告變數降級缺陷
+- **WHEN** 系統驗證內嵌於 `go:embed` 之預編譯 JavaScript bundle
+- **THEN** bundle 內的 `requestMode` 方法存在且不含 esbuild 降級邏輯賦值遺失宣告之缺陷模式（`void 0||(<id>={})`）
 
 ### Requirement: WebSocket 來源（Origin）可組態驗證與預設同源防護
 系統 MUST 於 `Config` 提供可選的 `CheckOrigin func(r *http.Request) bool` 欄位以控制 `GET /ws` 的來源檢查；當 `Config.CheckOrigin` 為 `nil` 時，系統 MUST 預設執行同源檢查（允許缺少 `Origin` 標頭的非瀏覽器請求，或 `Origin` 主機與請求 `Host` 相符的同源請求，拒絕跨來源請求並回應 HTTP `403 Forbidden`）；當設定自訂 `Config.CheckOrigin` 時，系統 MUST 依該函式回傳值決定是否允許升級。

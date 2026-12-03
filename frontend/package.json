@@ -8,7 +8,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "prepare-fonts": "node scripts/prepare-fonts.mjs"
+    "prepare-fonts": "node scripts/prepare-fonts.mjs",
+    "verify:decrqm": "node scripts/verify-decrqm.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
@@ -19,6 +20,6 @@
   "devDependencies": {
     "cn-font-split": "^8.0.0",
     "typescript": "^5.9.3",
-    "vite": "^6.3.5"
+    "vite": "^7.3.8"
   }
 }

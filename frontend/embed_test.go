@@ -15,8 +15,10 @@ import (
 )
 
 var (
-	htmlAssetRefRe = regexp.MustCompile(`(?:src|href)="([^"]+)"`)
-	cssURLRefRe    = regexp.MustCompile(`url\(["']?([^"')]+)["']?\)`)
+	htmlAssetRefRe       = regexp.MustCompile(`(?:src|href)="([^"]+)"`)
+	cssURLRefRe          = regexp.MustCompile(`url\(["']?([^"')]+)["']?\)`)
+	requestModeDefRe     = regexp.MustCompile(`\brequestMode\([A-Za-z_$][\w$]*,[A-Za-z_$][\w$]*\)\{`)
+	esbuildDroppedDeclRe = regexp.MustCompile(`void 0\|\|\([A-Za-z_$][\w$]*=\{\}\)`)
 )
 
 func readEmbeddedFile(t *testing.T, fsys http.FileSystem, name string) []byte {
@@ -93,4 +95,40 @@ func TestGetFileSystem(t *testing.T) {
 
 	licenseBytes := readEmbeddedFile(t, fsys, "fonts/sarasa-fixed-tc/OFL-1.1.txt")
 	assert.Contains(t, string(licenseBytes), "SIL Open Font License")
+}
+
+func TestEmbeddedJS_NoRequestModeLoweringBug(t *testing.T) {
+	t.Parallel()
+
+	fsys := frontend.GetFileSystem()
+	require.NotNil(t, fsys)
+
+	html := string(readEmbeddedFile(t, fsys, "index.html"))
+	matches := htmlAssetRefRe.FindAllStringSubmatch(html, -1)
+	require.NotEmpty(t, matches)
+
+	foundRequestMode := false
+	for _, m := range matches {
+		assetPath, ok := strings.CutPrefix(m[1], "/dist/")
+		if !ok || !strings.HasSuffix(assetPath, ".js") {
+			continue
+		}
+
+		js := string(readEmbeddedFile(t, fsys, assetPath))
+		assert.False(t, esbuildDroppedDeclRe.MatchString(js),
+			"embedded bundle %q contains dropped-declaration logical assignment bug (evanw/esbuild#4508)", assetPath)
+
+		loc := requestModeDefRe.FindStringIndex(js)
+		if loc == nil {
+			continue
+		}
+		foundRequestMode = true
+
+		end := min(len(js), loc[0]+400)
+		snippet := js[loc[0]:end]
+		assert.False(t, esbuildDroppedDeclRe.MatchString(snippet),
+			"requestMode in %q assigns to undeclared variable: %s", assetPath, snippet)
+	}
+
+	assert.True(t, foundRequestMode, "embedded JS bundles must include xterm InputHandler.requestMode definition")
 }

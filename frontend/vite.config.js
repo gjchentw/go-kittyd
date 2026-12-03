@@ -41,6 +41,8 @@ export default defineConfig({
   base: '/dist/',
   plugins: [kittydFontsPlugin()],
   build: {
+    // Match tsconfig.json (ES2022) so logical assignment (||=) in @xterm/xterm is never downleveled.
+    target: 'es2022',
     outDir: 'dist',
     // Preserve pre-split font chunks under dist/fonts/ while kittydFontsPlugin refreshes dist/assets/.
     emptyOutDir: false,
