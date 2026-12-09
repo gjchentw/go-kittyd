@@ -591,3 +591,142 @@ func TestWebSocket_CustomCheckOrigin(t *testing.T) {
 	waitDone(t, handlerDone, "denied origin handler should return immediately")
 	assert.Equal(t, int32(1), factoryCalls.Load())
 }
+
+func TestWebSocket_KeepAlive_PongExtendsIdleSession(t *testing.T) {
+	t.Parallel()
+
+	wsURL, handlerDone := startWSServer(t, kittyd.Config{
+		Logger:         &testLogger{},
+		SessionFactory: func() (kittyd.Terminal, error) { return kittyd.NewEchoTerminal(), nil },
+		PingInterval:   40 * time.Millisecond,
+		PongTimeout:    140 * time.Millisecond,
+		WriteTimeout:   500 * time.Millisecond,
+	})
+
+	conn := dialWS(t, wsURL)
+	var pings atomic.Int32
+	defaultPing := conn.PingHandler()
+	conn.SetPingHandler(func(appData string) error {
+		pings.Add(1)
+		return defaultPing(appData)
+	})
+
+	readCh := make(chan []byte, 4)
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				readErrCh <- err
+				return
+			}
+			readCh <- data
+		}
+	}()
+
+	// Wait longer than PongTimeout while terminal is idle; automatic Pong replies must keep session alive.
+	require.Eventually(t, func() bool {
+		return pings.Load() >= 3
+	}, 2*time.Second, 20*time.Millisecond, "expected server to send multiple Ping frames")
+
+	select {
+	case err := <-readErrCh:
+		require.FailNowf(t, "idle session closed despite Pong replies", "err=%v", err)
+	default:
+	}
+
+	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte("still-alive")))
+	select {
+	case got := <-readCh:
+		assert.Equal(t, []byte("still-alive"), got)
+	case err := <-readErrCh:
+		require.FailNowf(t, "read failed after idle keepalive", "err=%v", err)
+	case <-time.After(2 * time.Second):
+		require.FailNow(t, "timed out waiting for echo after keepalive")
+	}
+
+	require.NoError(t, conn.Close())
+	waitDone(t, handlerDone, "handler should exit cleanly after client close")
+}
+
+func TestWebSocket_KeepAlive_PongTimeoutClosesSessionAndTerminal(t *testing.T) {
+	t.Parallel()
+
+	var term *transformTerminal
+	var termMu sync.Mutex
+	wsURL, handlerDone := startWSServer(t, kittyd.Config{
+		Logger: &testLogger{},
+		SessionFactory: func() (kittyd.Terminal, error) {
+			tt := newTransformTerminal(nil)
+			termMu.Lock()
+			term = tt
+			termMu.Unlock()
+			return tt, nil
+		},
+		PingInterval: 30 * time.Millisecond,
+		PongTimeout:  90 * time.Millisecond,
+		WriteTimeout: 500 * time.Millisecond,
+	})
+
+	// Dial and deliberately do NOT call ReadMessage(), so gorilla/websocket never processes Ping or sends Pong.
+	conn := dialWS(t, wsURL)
+	_ = conn
+
+	waitDone(t, handlerDone, "handler should close session after PongTimeout expires")
+	termMu.Lock()
+	tt := term
+	termMu.Unlock()
+	require.NotNil(t, tt)
+	assert.True(t, tt.closed.Load(), "terminal should be closed when PongTimeout expires")
+}
+
+func TestWebSocket_KeepAlive_DefaultPongTimeoutDerivesFromPingInterval(t *testing.T) {
+	t.Parallel()
+
+	var term *transformTerminal
+	var termMu sync.Mutex
+	wsURL, handlerDone := startWSServer(t, kittyd.Config{
+		Logger: &testLogger{},
+		SessionFactory: func() (kittyd.Terminal, error) {
+			tt := newTransformTerminal(nil)
+			termMu.Lock()
+			term = tt
+			termMu.Unlock()
+			return tt, nil
+		},
+		PingInterval: 35 * time.Millisecond,
+		// PongTimeout omitted (0) -> defaults to 2 * PingInterval (70ms).
+	})
+
+	conn := dialWS(t, wsURL)
+	_ = conn
+
+	waitDone(t, handlerDone, "handler should close session using derived 2*PingInterval PongTimeout")
+	termMu.Lock()
+	tt := term
+	termMu.Unlock()
+	require.NotNil(t, tt)
+	assert.True(t, tt.closed.Load(), "terminal should be closed on derived PongTimeout")
+}
+
+func TestWebSocket_KeepAlive_DisabledWithNegativeIntervals(t *testing.T) {
+	t.Parallel()
+
+	wsURL, handlerDone := startWSServer(t, kittyd.Config{
+		Logger:         &testLogger{},
+		SessionFactory: func() (kittyd.Terminal, error) { return kittyd.NewEchoTerminal(), nil },
+		PingInterval:   -1,
+		WriteTimeout:   -1,
+	})
+
+	conn := dialWS(t, wsURL)
+	time.Sleep(120 * time.Millisecond)
+
+	require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte("no-keepalive-ok")))
+	_, data, err := conn.ReadMessage()
+	require.NoError(t, err)
+	assert.Equal(t, []byte("no-keepalive-ok"), data)
+
+	require.NoError(t, conn.Close())
+	waitDone(t, handlerDone, "handler should exit cleanly when keepalive disabled")
+}

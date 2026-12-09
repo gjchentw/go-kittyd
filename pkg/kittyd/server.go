@@ -40,6 +40,11 @@ type Logger interface {
 	Printf(format string, v ...any)
 }
 
+const (
+	defaultPingInterval = 30 * time.Second
+	defaultWriteTimeout = 10 * time.Second
+)
+
 type Config struct {
 	SessionFactory SessionFactory
 	// OnReload is called when SIGHUP is received.
@@ -51,6 +56,15 @@ type Config struct {
 	// CheckOrigin validates the WebSocket upgrade request Origin header.
 	// When nil, gorilla/websocket's default same-origin check is enforced.
 	CheckOrigin func(r *http.Request) bool
+	// PingInterval controls how often the server sends RFC 6455 Ping frames.
+	// Zero defaults to 30s; negative disables keepalive pings and read deadlines.
+	PingInterval time.Duration
+	// PongTimeout bounds how long the server waits for a Pong or client frame when keepalive is enabled.
+	// Non-positive defaults to 2 * PingInterval.
+	PongTimeout time.Duration
+	// WriteTimeout bounds each WebSocket write (Binary and Ping frames).
+	// Zero defaults to 10s; negative disables write deadlines.
+	WriteTimeout time.Duration
 }
 
 // getConfig returns a Config with default values if they are not provided.
@@ -76,6 +90,46 @@ func (cfg Config) logger() Logger {
 	return log.Default()
 }
 
+func (cfg Config) resolveTimeouts() (pingInterval, pongTimeout, writeTimeout time.Duration) {
+	switch {
+	case cfg.PingInterval == 0:
+		pingInterval = defaultPingInterval
+	case cfg.PingInterval > 0:
+		pingInterval = cfg.PingInterval
+	}
+	if pingInterval > 0 {
+		if cfg.PongTimeout > 0 {
+			pongTimeout = cfg.PongTimeout
+		} else {
+			pongTimeout = 2 * pingInterval
+		}
+	}
+	switch {
+	case cfg.WriteTimeout == 0:
+		writeTimeout = defaultWriteTimeout
+	case cfg.WriteTimeout > 0:
+		writeTimeout = cfg.WriteTimeout
+	}
+	return pingInterval, pongTimeout, writeTimeout
+}
+
+type wsConnWriter struct {
+	mu           sync.Mutex
+	conn         *websocket.Conn
+	writeTimeout time.Duration
+}
+
+func (w *wsConnWriter) writeMessage(msgType int, data []byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.writeTimeout > 0 {
+		if err := w.conn.SetWriteDeadline(time.Now().Add(w.writeTimeout)); err != nil {
+			return fmt.Errorf("set websocket write deadline: %w", err)
+		}
+	}
+	return w.conn.WriteMessage(msgType, data)
+}
+
 // HandleWebsocket for GET /ws (WebSocket terminal)
 func (cfg Config) HandleWebsocket(c *gin.Context) {
 	logger := cfg.logger()
@@ -97,10 +151,13 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 		return
 	}
 
+	pingInterval, pongTimeout, writeTimeout := cfg.resolveTimeouts()
+	writer := &wsConnWriter{conn: conn, writeTimeout: writeTimeout}
+
 	term, err := cfg.SessionFactory()
 	if err != nil {
 		logger.Printf("Failed to create terminal session: %v", err)
-		if werr := conn.WriteMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error())); werr != nil {
+		if werr := writer.writeMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error())); werr != nil {
 			logger.Printf("Failed to write error message to websocket: %v", werr)
 		}
 		if cerr := conn.Close(); cerr != nil {
@@ -109,7 +166,9 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 		return
 	}
 
+	pingStop := make(chan struct{})
 	closeSession := sync.OnceFunc(func() {
+		close(pingStop)
 		if cerr := term.Close(); cerr != nil && !errors.Is(cerr, os.ErrClosed) {
 			logger.Printf("Failed to close terminal: %v", cerr)
 		}
@@ -119,30 +178,67 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 	})
 	defer closeSession()
 
+	if pongTimeout > 0 {
+		if err := conn.SetReadDeadline(time.Now().Add(pongTimeout)); err != nil {
+			logger.Printf("Failed to set websocket read deadline: %v", err)
+			return
+		}
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(pongTimeout))
+		})
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 
 	go func() {
 		defer wg.Done()
 		defer closeSession()
-		pumpTerminalToWS(term, conn, logger)
+		pumpTerminalToWS(term, writer, logger)
 	}()
 
 	go func() {
 		defer wg.Done()
 		defer closeSession()
-		pumpWSToTerminal(conn, term, logger)
+		pumpWSToTerminal(conn, term, pongTimeout, logger)
 	}()
+
+	if pingInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer closeSession()
+			pumpWSPing(writer, pingInterval, pingStop, logger)
+		}()
+	}
 
 	wg.Wait()
 }
 
-func pumpTerminalToWS(term Terminal, conn *websocket.Conn, logger Logger) {
+func pumpWSPing(writer *wsConnWriter, interval time.Duration, stop <-chan struct{}, logger Logger) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if err := writer.writeMessage(websocket.PingMessage, nil); err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					logger.Printf("Write websocket ping failed: %v", err)
+				}
+				return
+			}
+		}
+	}
+}
+
+func pumpTerminalToWS(term Terminal, writer *wsConnWriter, logger Logger) {
 	buf := make([]byte, 4096)
 	for {
 		n, err := term.Read(buf)
 		if n > 0 {
-			if werr := conn.WriteMessage(websocket.BinaryMessage, buf[:n]); werr != nil {
+			if werr := writer.writeMessage(websocket.BinaryMessage, buf[:n]); werr != nil {
 				logger.Printf("Write to websocket failed: %v", werr)
 				return
 			}
@@ -156,7 +252,7 @@ func pumpTerminalToWS(term Terminal, conn *websocket.Conn, logger Logger) {
 	}
 }
 
-func pumpWSToTerminal(conn *websocket.Conn, term Terminal, logger Logger) {
+func pumpWSToTerminal(conn *websocket.Conn, term Terminal, pongTimeout time.Duration, logger Logger) {
 	for {
 		messageType, data, err := conn.ReadMessage()
 		if err != nil {
@@ -164,6 +260,12 @@ func pumpWSToTerminal(conn *websocket.Conn, term Terminal, logger Logger) {
 				logger.Printf("Websocket closed unexpected: %v", err)
 			}
 			return
+		}
+		if pongTimeout > 0 {
+			if err := conn.SetReadDeadline(time.Now().Add(pongTimeout)); err != nil {
+				logger.Printf("Failed to refresh websocket read deadline: %v", err)
+				return
+			}
 		}
 
 		switch messageType {
