@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -65,6 +66,9 @@ type Config struct {
 	// WriteTimeout bounds each WebSocket write (Binary and Ping frames).
 	// Zero defaults to 10s; negative disables write deadlines.
 	WriteTimeout time.Duration
+	// UI configures browser terminal presentation, fixed-grid scaling, and theme.
+	// Zero values preserve the default dynamic FitAddon terminal appearance.
+	UI UIConfig
 }
 
 // getConfig returns a Config with default values if they are not provided.
@@ -293,10 +297,25 @@ func handleControlMessage(data []byte, term Terminal, logger Logger) {
 	}
 }
 
-// HandleDist for GET /dist/*filepath (Ghostty assets)
+func isDistIndexPath(urlPath string) bool {
+	sub := strings.TrimPrefix(urlPath, "/dist")
+	return sub == "" || sub == "/" || sub == "/index.html"
+}
+
+// HandleDist for GET /dist/*filepath (Ghostty / xterm.js assets)
 func (cfg Config) HandleDist(c *gin.Context) {
+	if isDistIndexPath(c.Request.URL.Path) {
+		if rendered, err := cfg.RenderIndexHTML(); err == nil {
+			c.Data(http.StatusOK, "text/html; charset=utf-8", rendered)
+			return
+		}
+	}
+	dist := cfg.Dist
+	if dist == nil {
+		dist = frontend.GetFileSystem()
+	}
 	// Strip the "/dist" prefix for the file server
-	staticServer := http.StripPrefix("/dist", http.FileServer(cfg.Dist))
+	staticServer := http.StripPrefix("/dist", http.FileServer(dist))
 	staticServer.ServeHTTP(c.Writer, c.Request)
 }
 

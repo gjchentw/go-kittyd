@@ -9,6 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "prepare-fonts": "node scripts/prepare-fonts.mjs",
+    "test:layout": "node scripts/test-layout.mjs",
     "verify:decrqm": "node scripts/verify-decrqm.mjs"
   },
   "dependencies": {

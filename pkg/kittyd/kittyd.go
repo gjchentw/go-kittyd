@@ -1,6 +1,8 @@
 package kittyd
 
 import (
+	"net/http"
+
 	"github.com/gin-gonic/gin"
 	"github.com/ginmills/ginmill"
 )
@@ -15,13 +17,20 @@ type IKittyd interface {
 
 // kittyd handles the terminal sessions and assets
 type kittyd struct {
-	cfg Config
+	cfg       Config
+	indexHTML []byte
 }
 
 // New creates a new IKittyd instance
 func New(cfg Config) IKittyd {
+	resolved := getConfig(cfg)
+	rendered, err := resolved.RenderIndexHTML()
+	if err != nil {
+		rendered = nil
+	}
 	return &kittyd{
-		cfg: getConfig(cfg),
+		cfg:       resolved,
+		indexHTML: rendered,
 	}
 }
 
@@ -32,6 +41,10 @@ func (k *kittyd) WS(c *gin.Context) {
 
 // Dist implementation for IKittyd
 func (k *kittyd) Dist(c *gin.Context) {
+	if len(k.indexHTML) > 0 && isDistIndexPath(c.Request.URL.Path) {
+		c.Data(http.StatusOK, "text/html; charset=utf-8", k.indexHTML)
+		return
+	}
 	k.cfg.HandleDist(c)
 }
 

@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Kittyd Terminal</title>
     <link rel="icon" href="data:," />
     <style>
@@ -10,21 +10,46 @@
         margin: 0;
         padding: 0;
         width: 100%;
-        height: 100%;
+        height: 100vh;
+        height: 100dvh;
         background-color: #1a1b26;
         overflow: hidden;
       }
-      #terminal {
+      #stage {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+      }
+      body.mode-fit #terminal-wrap,
+      body.mode-fit #terminal {
         width: 100%;
         height: 100%;
       }
+      body.mode-fixed #terminal-wrap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transform-origin: center center;
+        will-change: transform;
+      }
+      body.mode-fixed.no-scrollback #terminal .xterm-viewport {
+        overflow: hidden !important;
+      }
     </style>
-    <script type="module" crossorigin src="/dist/assets/index-COcYxxxz.js"></script>
+    <!--KITTYD_CONFIG-->
+    <script type="module" crossorigin src="/dist/assets/index-Ct6ETiK1.js"></script>
     <link rel="stylesheet" crossorigin href="/dist/assets/index-DLuoa74B.css">
     <link rel="stylesheet" href="/dist/fonts/sarasa-fixed-tc/regular/result.css">
     <link rel="stylesheet" href="/dist/fonts/sarasa-fixed-tc/bold/result.css">
   </head>
-  <body>
-    <div id="terminal"></div>
+  <body class="mode-fit">
+    <main id="stage">
+      <div id="terminal-wrap">
+        <div id="terminal"></div>
+      </div>
+    </main>
   </body>
 </html>

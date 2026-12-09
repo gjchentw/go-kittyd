@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"testing/fstest"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -94,4 +95,63 @@ func TestWSHandlerBasic(t *testing.T) {
 	})
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
+}
+
+func TestDistHandler_InjectsCustomUI(t *testing.T) {
+	t.Parallel()
+
+	cfg := Config{
+		UI: UIConfig{
+			Title: "QKMJ $100",
+			Cols:  80,
+			Rows:  24,
+			Theme: Theme{Background: "#000000"},
+		},
+	}
+	k := New(cfg)
+	expected, err := cfg.RenderIndexHTML()
+	require.NoError(t, err)
+
+	for _, reqPath := range []string{"/dist/", "/dist/index.html"} {
+		t.Run(reqPath, func(t *testing.T) {
+			t.Parallel()
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, reqPath, http.NoBody)
+
+			k.Dist(c)
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, "text/html; charset=utf-8", w.Header().Get("Content-Type"))
+			assert.Equal(t, string(expected), w.Body.String())
+			assert.Contains(t, w.Body.String(), "<title>QKMJ $100</title>")
+		})
+	}
+}
+
+func TestDistHandler_CustomDistWithoutIndexFallsBack(t *testing.T) {
+	t.Parallel()
+
+	cfg := Config{
+		Dist: http.FS(fstest.MapFS{
+			"hello.txt": {Data: []byte("custom-asset")},
+		}),
+	}
+	k := New(cfg)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/dist/hello.txt", http.NoBody)
+	k.Dist(c)
+
+	assert.Equal(t, http.StatusOK, w.Code)
+	assert.Equal(t, "custom-asset", w.Body.String())
+
+	wRoot := httptest.NewRecorder()
+	cRoot, _ := gin.CreateTestContext(wRoot)
+	cRoot.Request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/dist/", http.NoBody)
+	k.Dist(cRoot)
+
+	assert.Equal(t, http.StatusOK, wRoot.Code)
+	assert.Contains(t, wRoot.Body.String(), "hello.txt")
 }
