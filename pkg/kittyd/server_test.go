@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -236,5 +237,106 @@ func TestStartSignals(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("SIGTERM did not shut down the server within timeout")
+	}
+}
+
+func TestHandleWebsocketSubprotocols(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		serverProtos []string
+		clientProtos []string
+		mutateAfter  bool
+		wantProto    string
+	}{
+		{
+			name:         "matches telnet subprotocol",
+			serverProtos: []string{"telnet"},
+			clientProtos: []string{"telnet"},
+			wantProto:    "telnet",
+		},
+		{
+			name:         "matches telnet in client multi-value list",
+			serverProtos: []string{"telnet"},
+			clientProtos: []string{"binary", "telnet"},
+			wantProto:    "telnet",
+		},
+		{
+			name:         "omits header when server subprotocols nil",
+			serverProtos: nil,
+			clientProtos: []string{"telnet"},
+			wantProto:    "",
+		},
+		{
+			name:         "omits header when server subprotocols empty",
+			serverProtos: []string{},
+			clientProtos: []string{"telnet"},
+			wantProto:    "",
+		},
+		{
+			name:         "omits header when client sends unmatched subprotocol",
+			serverProtos: []string{"telnet"},
+			clientProtos: []string{"ssh"},
+			wantProto:    "",
+		},
+		{
+			name:         "omits header when client sends no subprotocol",
+			serverProtos: []string{"telnet"},
+			clientProtos: nil,
+			wantProto:    "",
+		},
+		{
+			name:         "defensively copies server subprotocols slice",
+			serverProtos: []string{"telnet"},
+			clientProtos: []string{"telnet"},
+			mutateAfter:  true,
+			wantProto:    "telnet",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			gin.SetMode(gin.TestMode)
+			engine := gin.New()
+			cfg := Config{
+				SessionFactory: func() (Terminal, error) {
+					return NewEchoTerminal(), nil
+				},
+				Subprotocols: tc.serverProtos,
+				PingInterval: -1,
+			}
+			k := New(cfg)
+			if tc.mutateAfter && len(cfg.Subprotocols) > 0 {
+				cfg.Subprotocols[0] = "mutated"
+			}
+			engine.GET("/ws", k.WS)
+
+			srv := httptest.NewServer(engine)
+			t.Cleanup(srv.Close)
+
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+			dialer := websocket.Dialer{
+				Subprotocols: tc.clientProtos,
+			}
+			conn, resp, err := dialer.DialContext(t.Context(), wsURL, nil)
+			require.NoError(t, err)
+			if resp != nil && resp.Body != nil {
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+
+			assert.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+			assert.Equal(t, tc.wantProto, resp.Header.Get("Sec-WebSocket-Protocol"))
+
+			// Confirm bidirectional terminal I/O still works after negotiation.
+			require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte("hi")))
+			msgType, payload, err := conn.ReadMessage()
+			require.NoError(t, err)
+			assert.Equal(t, websocket.BinaryMessage, msgType)
+			assert.Equal(t, []byte("hi"), payload)
+		})
 	}
 }

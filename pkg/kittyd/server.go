@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -57,6 +58,9 @@ type Config struct {
 	// CheckOrigin validates the WebSocket upgrade request Origin header.
 	// When nil, gorilla/websocket's default same-origin check is enforced.
 	CheckOrigin func(r *http.Request) bool
+	// Subprotocols lists supported WebSocket subprotocols in server preference order.
+	// When empty, Sec-WebSocket-Protocol is omitted from upgrade responses.
+	Subprotocols []string
 	// PingInterval controls how often the server sends RFC 6455 Ping frames.
 	// Zero defaults to 30s; negative disables keepalive pings and read deadlines.
 	PingInterval time.Duration
@@ -84,6 +88,7 @@ func getConfig(cfg Config) Config {
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
 	}
+	cfg.Subprotocols = slices.Clone(cfg.Subprotocols)
 	return cfg
 }
 
@@ -139,7 +144,8 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 	logger := cfg.logger()
 
 	upgrader := websocket.Upgrader{
-		CheckOrigin: cfg.CheckOrigin,
+		CheckOrigin:  cfg.CheckOrigin,
+		Subprotocols: cfg.Subprotocols,
 	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
