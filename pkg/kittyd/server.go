@@ -37,6 +37,15 @@ type Terminal interface {
 // SessionFactory creates a new terminal session.
 type SessionFactory func() (Terminal, error)
 
+// SessionInfo carries negotiated WebSocket connection metadata for terminal session creation.
+type SessionInfo struct {
+	// Subprotocol is the WebSocket subprotocol negotiated during the HTTP 101 upgrade, or "" if none.
+	Subprotocol string
+}
+
+// SessionFactoryWithInfo creates a new terminal session using negotiated WebSocket connection metadata.
+type SessionFactoryWithInfo func(info SessionInfo) (Terminal, error)
+
 // Logger defines a simple interface for logging, compatible with std log and zerolog.
 type Logger interface {
 	Printf(format string, v ...any)
@@ -49,6 +58,9 @@ const (
 
 type Config struct {
 	SessionFactory SessionFactory
+	// SessionFactoryWithInfo creates a new terminal session with negotiated WebSocket metadata.
+	// When non-nil, it takes precedence over SessionFactory.
+	SessionFactoryWithInfo SessionFactoryWithInfo
 	// OnReload is called when SIGHUP is received.
 	OnReload func()
 	// Dist is the filesystem for static assets (Ghostty / xterm.js frontend assets).
@@ -77,7 +89,7 @@ type Config struct {
 
 // getConfig returns a Config with default values if they are not provided.
 func getConfig(cfg Config) Config {
-	if cfg.SessionFactory == nil {
+	if cfg.SessionFactory == nil && cfg.SessionFactoryWithInfo == nil {
 		cfg.SessionFactory = func() (Terminal, error) {
 			return NewEchoTerminal(), nil
 		}
@@ -97,6 +109,18 @@ func (cfg Config) logger() Logger {
 		return cfg.Logger
 	}
 	return log.Default()
+}
+
+func (cfg Config) createSession(subprotocol string) (term Terminal, configured bool, err error) {
+	if cfg.SessionFactoryWithInfo != nil {
+		term, err = cfg.SessionFactoryWithInfo(SessionInfo{Subprotocol: subprotocol})
+		return term, true, err
+	}
+	if cfg.SessionFactory != nil {
+		term, err = cfg.SessionFactory()
+		return term, true, err
+	}
+	return nil, false, nil
 }
 
 func (cfg Config) resolveTimeouts() (pingInterval, pongTimeout, writeTimeout time.Duration) {
@@ -153,7 +177,8 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 		return
 	}
 
-	if cfg.SessionFactory == nil {
+	term, ok, err := cfg.createSession(conn.Subprotocol())
+	if !ok {
 		logger.Printf("SessionFactory is nil")
 		if cerr := conn.Close(); cerr != nil {
 			logger.Printf("Failed to close websocket: %v", cerr)
@@ -164,7 +189,6 @@ func (cfg Config) HandleWebsocket(c *gin.Context) {
 	pingInterval, pongTimeout, writeTimeout := cfg.resolveTimeouts()
 	writer := &wsConnWriter{conn: conn, writeTimeout: writeTimeout}
 
-	term, err := cfg.SessionFactory()
 	if err != nil {
 		logger.Printf("Failed to create terminal session: %v", err)
 		if werr := writer.writeMessage(websocket.TextMessage, []byte("Failed to create terminal: "+err.Error())); werr != nil {

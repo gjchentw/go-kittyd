@@ -340,3 +340,146 @@ func TestHandleWebsocketSubprotocols(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleWebsocketSessionFactoryWithInfo(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		clientProtos     []string
+		useInfoFactory   bool
+		useLegacyFactory bool
+		factoryErr       error
+		directHandler    bool
+		wantInfoCalled   bool
+		wantLegacyCalled bool
+		wantSubprotocol  string
+		wantTextErrSub   string
+		wantClose        bool
+	}{
+		{
+			name:            "passes negotiated telnet subprotocol to SessionFactoryWithInfo",
+			clientProtos:    []string{"telnet"},
+			useInfoFactory:  true,
+			wantInfoCalled:  true,
+			wantSubprotocol: "telnet",
+		},
+		{
+			name:            "passes empty subprotocol when client sends none",
+			clientProtos:    nil,
+			useInfoFactory:  true,
+			wantInfoCalled:  true,
+			wantSubprotocol: "",
+		},
+		{
+			name:             "prefers SessionFactoryWithInfo over legacy SessionFactory",
+			clientProtos:     []string{"telnet"},
+			useInfoFactory:   true,
+			useLegacyFactory: true,
+			wantInfoCalled:   true,
+			wantLegacyCalled: false,
+			wantSubprotocol:  "telnet",
+		},
+		{
+			name:             "falls back to legacy SessionFactory when SessionFactoryWithInfo is nil",
+			clientProtos:     []string{"telnet"},
+			useInfoFactory:   false,
+			useLegacyFactory: true,
+			wantInfoCalled:   false,
+			wantLegacyCalled: true,
+		},
+		{
+			name:            "factory error reports text error and closes cleanly",
+			clientProtos:    []string{"telnet"},
+			useInfoFactory:  true,
+			factoryErr:      errors.New("boom session"),
+			wantInfoCalled:  true,
+			wantSubprotocol: "telnet",
+			wantTextErrSub:  "Failed to create terminal: boom session",
+			wantClose:       true,
+		},
+		{
+			name:          "both factories nil closes safely without panic",
+			clientProtos:  []string{"telnet"},
+			directHandler: true,
+			wantClose:     true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var (
+				infoCalled   bool
+				legacyCalled bool
+				gotInfo      SessionInfo
+			)
+
+			cfg := Config{
+				Subprotocols: []string{"telnet"},
+				PingInterval: -1,
+			}
+			if tc.useInfoFactory {
+				cfg.SessionFactoryWithInfo = func(info SessionInfo) (Terminal, error) {
+					infoCalled = true
+					gotInfo = info
+					if tc.factoryErr != nil {
+						return nil, tc.factoryErr
+					}
+					return NewEchoTerminal(), nil
+				}
+			}
+			if tc.useLegacyFactory {
+				cfg.SessionFactory = func() (Terminal, error) {
+					legacyCalled = true
+					return NewEchoTerminal(), nil
+				}
+			}
+
+			gin.SetMode(gin.TestMode)
+			engine := gin.New()
+			if tc.directHandler {
+				engine.GET("/ws", cfg.HandleWebsocket)
+			} else {
+				k := New(cfg)
+				engine.GET("/ws", k.WS)
+			}
+
+			srv := httptest.NewServer(engine)
+			t.Cleanup(srv.Close)
+
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+			dialer := websocket.Dialer{Subprotocols: tc.clientProtos}
+			conn, resp, err := dialer.DialContext(t.Context(), wsURL, nil)
+			require.NoError(t, err)
+			if resp != nil && resp.Body != nil {
+				t.Cleanup(func() { _ = resp.Body.Close() })
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+
+			if tc.wantClose {
+				if tc.wantTextErrSub != "" {
+					msgType, data, readErr := conn.ReadMessage()
+					require.NoError(t, readErr)
+					assert.Equal(t, websocket.TextMessage, msgType)
+					assert.Contains(t, string(data), tc.wantTextErrSub)
+				}
+				_, _, closeErr := conn.ReadMessage()
+				require.Error(t, closeErr)
+			} else {
+				require.NoError(t, conn.WriteMessage(websocket.BinaryMessage, []byte("ping")))
+				msgType, data, readErr := conn.ReadMessage()
+				require.NoError(t, readErr)
+				assert.Equal(t, websocket.BinaryMessage, msgType)
+				assert.Equal(t, []byte("ping"), data)
+			}
+
+			assert.Equal(t, tc.wantInfoCalled, infoCalled)
+			assert.Equal(t, tc.wantLegacyCalled, legacyCalled)
+			if tc.wantInfoCalled {
+				assert.Equal(t, tc.wantSubprotocol, gotInfo.Subprotocol)
+			}
+		})
+	}
+}
